@@ -41,8 +41,8 @@
 &eth0 {
 	mac-address = [ 00 06 dc 81 4f a3 ];
 	local-mac-address = [ 00 06 dc 81 4f a3 ];
-	phy-mode = "rgmii-id";
-	phy-connection-type = "rgmii-id";
+	phy-mode = "rgmii";
+	phy-connection-type = "rgmii";
 	phy-handle = <&eth0_phy>;
 
 	eth0_phy: ethernet-phy@1 {

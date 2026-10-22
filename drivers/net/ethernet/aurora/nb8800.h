@@ -12,7 +12,7 @@
 
 #define NB8800_DESC_LOW			4
 
-#define RX_BUF_SIZE			1552
+#define RX_BUF_SIZE			1534
 
 #define RX_COPYBREAK			256
 #define RX_COPYHDR			128

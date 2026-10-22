@@ -8,16 +8,25 @@
 
 static int tangox_phy_init(struct phy_device *phydev)
 {
-	int val;
+	int err;
 
 	pr_info("tangox: applying Popcorn Hour VSC8601 RGMII skew tuning...\n");
 
-	/* Standard Page 0, Reg 23 (MII_RESV1): Enable RGMII Skew (bit 8 = 0x0100, 2.0ns delay) */
-	val = phy_read(phydev, 23);
-	if (val >= 0)
-		phy_write(phydev, 23, val | 0x0100);
+	/* Extended Page 1: Configure RGMII clock-to-data skew (28E = 0xA036) */
+	err = phy_write(phydev, 31, 1);
+	if (!err) {
+		phy_write(phydev, 16, 0x0000);
+		phy_write(phydev, 17, 0x9000);
+		phy_write(phydev, 18, 0x0048);
+		phy_write(phydev, 28, 0xa036);
+		phy_write(phydev, 29, 0x1000);
+	}
+	phy_write(phydev, 31, 0);
 
-	pr_info("tangox: VSC8601 RGMII skew applied successfully!\n");
+	/* Standard Page 0, Reg 23: Enable RGMII mode & clock skew (0x1100 matching stock) */
+	phy_write(phydev, 23, 0x1100);
+
+	pr_info("tangox: VSC8601 RGMII skew (28E=0xa036, 23=0x1100) applied successfully!\n");
 	return 0;
 }
 

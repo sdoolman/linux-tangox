@@ -134,8 +134,20 @@ static int vsc8601_config_init(struct phy_device *phydev)
 {
 	int ret;
 
-	/* Standard Page 0, Reg 23: Enable RGMII Skew (2.0ns delay on RX & TX clocks) */
-	ret = vsc8601_add_skew(phydev);
+	/* Extended Page 1: Configure RGMII clock-to-data skew (28E = 0xA036) */
+	ret = phy_write(phydev, 31, 1);
+	if (ret < 0)
+		return ret;
+
+	phy_write(phydev, 16, 0x0000);
+	phy_write(phydev, 17, 0x9000);
+	phy_write(phydev, 18, 0x0048);
+	phy_write(phydev, 28, 0xa036);
+	phy_write(phydev, 29, 0x1000);
+	phy_write(phydev, 31, 0);
+
+	/* Standard Page 0, Reg 23: Enable RGMII mode & clock skew (0x1100 matching stock) */
+	ret = phy_write(phydev, 23, 0x1100);
 	if (ret < 0)
 		return ret;
 

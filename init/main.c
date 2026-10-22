@@ -1005,9 +1005,11 @@ static int __ref kernel_init(void *unused)
 
 	rcu_end_inkernel_boot();
 
-	/* DISARM HARDWARE WATCHDOG: Linux 4.9.0 has completed boot! */
-	(*(volatile u32 *)0xA001FD04UL) = 0x80000000UL;
+	/* REARM HARDWARE WATCHDOG: 120s budget for userspace init (XTAL_IN enabled) */
+	(*(volatile u32 *)0xA001FD04UL) = 0x80000001UL;
 	(*(volatile u32 *)0xA001FD00UL) = 0x00000000UL;
+	(*(volatile u32 *)0xA001FD04UL) = 0x00000001UL;
+	(*(volatile u32 *)0xA001FD00UL) = 0xC24F8000UL;
 
 	(*(volatile u32 *)0xA0061938UL) = 0xD5D5D5D5UL;
 	if (ramdisk_execute_command) {

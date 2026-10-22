@@ -191,7 +191,10 @@ static void nb8800_mac_af(struct net_device *dev, bool enable)
 
 static void nb8800_start_rx(struct net_device *dev)
 {
-	nb8800_setl(netdev_priv(dev), NB8800_RXC_CR, RCR_EN);
+	struct nb8800_priv *priv = netdev_priv(dev);
+	u32 val = nb8800_readl(priv, NB8800_RXC_CR);
+	if (!(val & RCR_EN))
+		nb8800_writel(priv, NB8800_RXC_CR, val | RCR_EN);
 }
 
 static int nb8800_alloc_rx(struct net_device *dev, unsigned int i, bool napi)
@@ -248,6 +251,8 @@ static void nb8800_receive(struct net_device *dev, unsigned int i,
 		dev->stats.rx_dropped++;
 		return;
 	}
+
+	dma_cache_inv((unsigned long)data, len);
 
 	if (len <= RX_COPYBREAK) {
 		dma_sync_single_for_cpu(&dev->dev, dma, len, DMA_FROM_DEVICE);
@@ -338,8 +343,8 @@ again:
 		wmb();	/* ensure new EOC is written before clearing old */
 		priv->rx_descs[priv->rx_eoc].desc.config &= ~DESC_EOC;
 		priv->rx_eoc = last;
-		nb8800_start_rx(dev);
 	}
+	nb8800_start_rx(dev);
 
 	if (work < budget) {
 		nb8800_writel(priv, NB8800_RX_ITR, priv->rx_itr_irq);
@@ -636,7 +641,6 @@ static void nb8800_pause_config(struct net_device *dev)
 {
 	struct nb8800_priv *priv = netdev_priv(dev);
 	struct phy_device *phydev = dev->phydev;
-	u32 rxcr;
 
 	if (priv->pause_aneg) {
 		if (!phydev || !phydev->link)
@@ -648,21 +652,7 @@ static void nb8800_pause_config(struct net_device *dev)
 
 	nb8800_modb(priv, NB8800_RX_CTL, RX_PAUSE_EN, priv->pause_rx);
 
-	rxcr = nb8800_readl(priv, NB8800_RXC_CR);
-	if (!!(rxcr & RCR_FL) == priv->pause_tx)
-		return;
-
-	if (netif_running(dev)) {
-		napi_disable(&priv->napi);
-		netif_tx_lock_bh(dev);
-		nb8800_dma_stop(dev);
-		nb8800_modl(priv, NB8800_RXC_CR, RCR_FL, priv->pause_tx);
-		nb8800_start_rx(dev);
-		netif_tx_unlock_bh(dev);
-		napi_enable(&priv->napi);
-	} else {
-		nb8800_modl(priv, NB8800_RXC_CR, RCR_FL, priv->pause_tx);
-	}
+	/* Bit 13 in RXC_CR is RCR_FI (Frame Interrupt) on SMP864x, do not toggle as flow control */
 }
 
 static void nb8800_link_reconfigure(struct net_device *dev)
@@ -672,19 +662,16 @@ static void nb8800_link_reconfigure(struct net_device *dev)
 	int change = 0;
 
 	if (phydev->link) {
-		if (phydev->speed != priv->speed) {
+		if (phydev->speed != priv->speed || phydev->duplex != priv->duplex) {
 			priv->speed = phydev->speed;
-			change = 1;
-		}
-
-		if (phydev->duplex != priv->duplex) {
 			priv->duplex = phydev->duplex;
 			change = 1;
 		}
 
-		if (change)
-			nb8800_mac_config(dev);
-
+		nb8800_mac_config(dev);
+		nb8800_mac_rx(dev, true);
+		nb8800_mac_tx(dev, true);
+		nb8800_start_rx(dev);
 		nb8800_pause_config(dev);
 	}
 
@@ -961,8 +948,8 @@ static int nb8800_open(struct net_device *dev)
 	int err;
 
 	/* clear any pending interrupts */
-	nb8800_writel(priv, NB8800_RXC_SR, 0xf);
-	nb8800_writel(priv, NB8800_TXC_SR, 0xf);
+	nb8800_writel(priv, NB8800_RXC_SR, 0xff);
+	nb8800_writel(priv, NB8800_TXC_SR, 0xff);
 
 	err = nb8800_dma_init(dev);
 	if (err)
@@ -988,6 +975,15 @@ static int nb8800_open(struct net_device *dev)
 	netif_start_queue(dev);
 
 	nb8800_start_rx(dev);
+
+	/* Immediately apply default Gigabit/RGMII MAC configuration */
+	priv->speed = SPEED_1000;
+	priv->duplex = DUPLEX_FULL;
+	priv->link = 1;
+	nb8800_mac_config(dev);
+	nb8800_mac_rx(dev, true);
+	nb8800_mac_tx(dev, true);
+
 	phy_start(phydev);
 
 	return 0;
@@ -1189,7 +1185,7 @@ static int nb8800_hw_init(struct net_device *dev)
 	/* Collision retry count */
 	nb8800_writeb(priv, NB8800_TX_CTL2, 5);
 
-	val = RX_PAD_STRIP | RX_AF_EN;
+	val = RX_RUNT | RX_PAD_STRIP | RX_SEND_CRC | RX_PAUSE_EN | RX_AF_EN;
 	nb8800_writeb(priv, NB8800_RX_CTL, val);
 
 	/* Chosen by fair dice roll */
@@ -1233,23 +1229,21 @@ static int nb8800_hw_init(struct net_device *dev)
 	val |= RCR_DM;		/* DMA descriptor mode */
 	val |= RCR_RS;		/* automatically store rx status */
 	val |= RCR_DIE;		/* interrupt at end of DMA chain */
-	val |= RCR_RFI(7);	/* interrupt after 7 frames received */
 	val |= RCR_BTS(2);	/* 32-byte bus transaction size */
+	val |= RCR_RFI(1);	/* interrupt on frame (1 frame threshold) */
+	val |= RX_BUF_SIZE << 16;
 	nb8800_writel(priv, NB8800_RXC_CR, val);
 
-	/* The rx interrupt can fire before the DMA has completed
-	 * unless a small delay is added.  50 us is hopefully enough.
-	 */
+	/* Throttle interrupts: 50us normal delay, 10ms while NAPI is polling */
 	priv->rx_itr_irq = clk_get_rate(priv->clk) / 20000;
-
-	/* In NAPI poll mode we want to disable interrupts, but the
-	 * hardware does not permit this.  Delay 10 ms instead.
-	 */
 	priv->rx_itr_poll = clk_get_rate(priv->clk) / 100;
-
 	nb8800_writel(priv, NB8800_RX_ITR, priv->rx_itr_irq);
 
-	priv->rx_dma_config = RX_BUF_SIZE | DESC_BTS(2) | DESC_DS | DESC_EOF;
+	/* Match stock vendor tangox_enet descriptor config exactly (0x002205FE):
+	 * RX_BUF_SIZE (1534) | DESC_BTS(2) (0x20000) | DESC_EOF (0x200000).
+	 * DESC_DS (bit 19) is omitted as on SMP864x hardware.
+	 */
+	priv->rx_dma_config = RX_BUF_SIZE | DESC_BTS(2) | DESC_EOF;
 
 	/* Flow control settings */
 
@@ -1259,9 +1253,9 @@ static int nb8800_hw_init(struct net_device *dev)
 	nb8800_writeb(priv, NB8800_PQ2, val & 0xff);
 
 	/* Auto-negotiate by default */
-	priv->pause_aneg = true;
-	priv->pause_rx = true;
-	priv->pause_tx = true;
+	priv->pause_aneg = false;
+	priv->pause_rx = false;
+	priv->pause_tx = false;
 
 	nb8800_mc_init(dev, 0);
 
@@ -1416,24 +1410,30 @@ static int nb8800_probe(struct platform_device *pdev)
 	priv->clk = devm_clk_get(&pdev->dev, NULL);
 	if (IS_ERR(priv->clk)) {
 		dev_err(&pdev->dev, "failed to get clock\n");
+		*(volatile u32 *)0xa006193c = 0xDEAD0001;
 		ret = PTR_ERR(priv->clk);
 		goto err_free_dev;
 	}
 
 	ret = clk_prepare_enable(priv->clk);
-	if (ret)
+	if (ret) {
+		*(volatile u32 *)0xa006193c = 0xDEAD0011;
 		goto err_free_dev;
+	}
 
 	spin_lock_init(&priv->tx_lock);
 
 	if (ops && ops->reset) {
 		ret = ops->reset(dev);
-		if (ret)
+		if (ret) {
+			*(volatile u32 *)0xa006193c = 0xDEAD0012;
 			goto err_disable_clk;
+		}
 	}
 
 	bus = devm_mdiobus_alloc(&pdev->dev);
 	if (!bus) {
+		*(volatile u32 *)0xa006193c = 0xDEAD0013;
 		ret = -ENOMEM;
 		goto err_disable_clk;
 	}
@@ -1448,7 +1448,8 @@ static int nb8800_probe(struct platform_device *pdev)
 
 	ret = of_mdiobus_register(bus, pdev->dev.of_node);
 	if (ret) {
-		dev_err(&pdev->dev, "failed to register MII bus\n");
+		dev_err(&pdev->dev, "failed to register MII bus: %d\n", ret);
+		*(volatile u32 *)0xa006193c = 0xDEAD0002;
 		goto err_disable_clk;
 	}
 
@@ -1456,6 +1457,7 @@ static int nb8800_probe(struct platform_device *pdev)
 		ret = of_phy_register_fixed_link(pdev->dev.of_node);
 		if (ret < 0) {
 			dev_err(&pdev->dev, "bad fixed-link spec\n");
+			*(volatile u32 *)0xa006193c = 0xDEAD0014;
 			goto err_free_bus;
 		}
 		priv->phy_node = of_node_get(pdev->dev.of_node);
@@ -1467,6 +1469,7 @@ static int nb8800_probe(struct platform_device *pdev)
 
 	if (!priv->phy_node) {
 		dev_err(&pdev->dev, "no PHY specified\n");
+		*(volatile u32 *)0xa006193c = 0xDEAD0003;
 		ret = -ENODEV;
 		goto err_free_bus;
 	}
@@ -1474,13 +1477,17 @@ static int nb8800_probe(struct platform_device *pdev)
 	priv->mii_bus = bus;
 
 	ret = nb8800_hw_init(dev);
-	if (ret)
+	if (ret) {
+		*(volatile u32 *)0xa006193c = 0xDEAD0004;
 		goto err_deregister_fixed_link;
+	}
 
 	if (ops && ops->init) {
 		ret = ops->init(dev);
-		if (ret)
+		if (ret) {
+			*(volatile u32 *)0xa006193c = 0xDEAD0005;
 			goto err_deregister_fixed_link;
+		}
 	}
 
 	dev->netdev_ops = &nb8800_netdev_ops;
@@ -1501,9 +1508,12 @@ static int nb8800_probe(struct platform_device *pdev)
 
 	ret = register_netdev(dev);
 	if (ret) {
-		netdev_err(dev, "failed to register netdev\n");
+		netdev_err(dev, "failed to register netdev: %d\n", ret);
+		*(volatile u32 *)0xa006193c = 0xDEAD0000 | (u16)(-ret);
 		goto err_free_dma;
 	}
+
+	*(volatile u32 *)0xa006193c = 0xCAFE0000;
 
 	netif_napi_add(dev, &priv->napi, nb8800_poll, NAPI_POLL_WEIGHT);
 

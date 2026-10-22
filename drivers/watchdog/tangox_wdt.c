@@ -20,7 +20,7 @@
 #include <linux/reboot.h>
 #include <linux/watchdog.h>
 
-#define DEFAULT_TIMEOUT 30
+#define DEFAULT_TIMEOUT 120
 
 static bool nowayout = WATCHDOG_NOWAYOUT;
 module_param(nowayout, bool, 0);
@@ -64,6 +64,9 @@ static int tangox_wdt_start(struct watchdog_device *wdt)
 	u32 ticks;
 
 	ticks = 1 + wdt->timeout * dev->clk_rate;
+	writel(WD_CONFIG_DISABLE | WD_CONFIG_XTAL_IN, dev->base + WD_CONFIG);
+	writel(0, dev->base + WD_COUNTER);
+	writel(WD_CONFIG_XTAL_IN, dev->base + WD_CONFIG);
 	writel(ticks, dev->base + WD_COUNTER);
 
 	return 0;
@@ -73,6 +76,7 @@ static int tangox_wdt_stop(struct watchdog_device *wdt)
 {
 	struct tangox_wdt_device *dev = watchdog_get_drvdata(wdt);
 
+	writel(WD_CONFIG_DISABLE | WD_CONFIG_XTAL_IN, dev->base + WD_CONFIG);
 	writel(0, dev->base + WD_COUNTER);
 
 	return 0;
@@ -149,7 +153,8 @@ static int tangox_wdt_probe(struct platform_device *pdev)
 	dev->wdt.ops = &tangox_wdt_ops;
 	dev->wdt.timeout = DEFAULT_TIMEOUT;
 	dev->wdt.min_timeout = 1;
-	dev->wdt.max_hw_heartbeat_ms = (U32_MAX - 1) / dev->clk_rate;
+	dev->wdt.max_timeout = 159;
+	dev->wdt.max_hw_heartbeat_ms = 159000;
 
 	watchdog_init_timeout(&dev->wdt, timeout, &pdev->dev);
 	watchdog_set_nowayout(&dev->wdt, nowayout);
@@ -166,13 +171,12 @@ static int tangox_wdt_probe(struct platform_device *pdev)
 	writel(WD_CONFIG_XTAL_IN, dev->base + WD_CONFIG);
 
 	/*
-	 * Mark as active and restart with configured timeout if
-	 * already running.
+	 * Keep watchdog running as an autonomous failsafe.
+	 * If userspace or network fails, the hardware counter will expire
+	 * and cleanly reset back to stock Linux via Yamon (remap[0] = 0x1FC00000).
 	 */
-	if (readl(dev->base + WD_COUNTER)) {
-		set_bit(WDOG_HW_RUNNING, &dev->wdt.status);
-		tangox_wdt_start(&dev->wdt);
-	}
+	set_bit(WDOG_HW_RUNNING, &dev->wdt.status);
+	tangox_wdt_start(&dev->wdt);
 
 	err = watchdog_register_device(&dev->wdt);
 	if (err)
