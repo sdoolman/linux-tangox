@@ -68,12 +68,19 @@ static void tangox_machine_restart(char *command)
 	writel(0, host_base + 0x1504);
 	mdelay(5);
 
-	/* 3. Reset internal USB PHY */
+	/* 3. Reset internal USB PHY + OHCI HCR & DPLL (vendor setup.c parity) */
 	tmp = readl(host_base + 0x1700);
 	writel(tmp | 1, host_base + 0x1700);
 	udelay(30);
 	writel(tmp, host_base + 0x1700);
 	mdelay(5);
+
+	tmp = readl(host_base + 0x1508);
+	writel(tmp | 0x01, host_base + 0x1508);
+
+	tmp = readl(host_base + 0x1700);
+	writel(tmp | (1U << 19), host_base + 0x1700);
+	mdelay(1);
 
 	/* 4. Restore CPU remap registers to Yamon boot state:
 	 * REMAP0_BASE (0x1fc00000) is mandatory for MIPS reset vector (0xbfc00000) to reach ROM!
@@ -86,13 +93,14 @@ static void tangox_machine_restart(char *command)
 		else
 			writel(0x04000000UL * (i - 1), remap_base + i * 4);
 	}
-	mb();
+	iob();
 
-	/* 5. Trigger clean hardware watchdog reset (~100 us delay via 32-bit GBUS writes) */
-	writel(0x80000001UL, sys_base + 0xFD04);
-	writel(0, sys_base + 0xFD00);
-	writel(0x00000001UL, sys_base + 0xFD04);
+	/* 5. Trigger clean hardware watchdog reset (exact vendor Tango3 sequence:
+	 * load counter while disabled [0xFD07=0x80], then clear 0xFD07 to start counting) */
+	writeb(0x80, sys_base + 0xFD07);
+	writeb(0x01, sys_base + 0xFD04);
 	writel(2700, sys_base + 0xFD00);
+	writeb(0x00, sys_base + 0xFD07);
 	iob();
 
 	while (1)
