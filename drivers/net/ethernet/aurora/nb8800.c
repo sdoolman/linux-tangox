@@ -37,34 +37,40 @@
 #include <linux/iopoll.h>
 #include <asm/barrier.h>
 
+#include <asm/barrier.h>
 #include "nb8800.h"
+
+static unsigned long nb8800_irq_masked;
 
 static void nb8800_tx_done(struct net_device *dev);
 static int nb8800_dma_stop(struct net_device *dev);
 
 static inline u8 nb8800_readb(struct nb8800_priv *priv, int reg)
 {
-	return readb_relaxed(priv->base + reg);
+	return readb(priv->base + reg);
 }
 
 static inline u32 nb8800_readl(struct nb8800_priv *priv, int reg)
 {
-	return readl_relaxed(priv->base + reg);
+	return readl(priv->base + reg);
 }
 
 static inline void nb8800_writeb(struct nb8800_priv *priv, int reg, u8 val)
 {
-	writeb_relaxed(val, priv->base + reg);
+	writeb(val, priv->base + reg);
+	iob();
 }
 
 static inline void nb8800_writew(struct nb8800_priv *priv, int reg, u16 val)
 {
-	writew_relaxed(val, priv->base + reg);
+	writew(val, priv->base + reg);
+	iob();
 }
 
 static inline void nb8800_writel(struct nb8800_priv *priv, int reg, u32 val)
 {
-	writel_relaxed(val, priv->base + reg);
+	writel(val, priv->base + reg);
+	iob();
 }
 
 static inline void nb8800_maskb(struct nb8800_priv *priv, int reg,
@@ -243,6 +249,11 @@ static void nb8800_receive(struct net_device *dev, unsigned int i,
 	unsigned int size;
 	int err;
 
+	if (unlikely(len < ETH_HLEN || len > RX_BUF_SIZE)) {
+		dev->stats.rx_dropped++;
+		return;
+	}
+
 	size = len <= RX_COPYBREAK ? len : RX_COPYHDR;
 
 	skb = napi_alloc_skb(&priv->napi, size);
@@ -322,10 +333,12 @@ again:
 
 		len = RX_BYTES_TRANSFERRED(rxd->report);
 
-		if (IS_RX_ERROR(rxd->report))
+		if (IS_RX_ERROR(rxd->report) || len < ETH_HLEN || len > RX_BUF_SIZE) {
 			nb8800_rx_error(dev, rxd->report);
-		else
+			dev->stats.rx_dropped++;
+		} else {
 			nb8800_receive(dev, next, len);
+		}
 
 		dev->stats.rx_packets++;
 		dev->stats.rx_bytes += len;
@@ -357,6 +370,8 @@ again:
 			goto again;
 
 		napi_complete_done(napi, work);
+		if (test_and_clear_bit(0, &nb8800_irq_masked))
+			enable_irq(dev->irq);
 	}
 
 	return work;
@@ -386,10 +401,11 @@ static void __nb8800_tx_dma_start(struct net_device *dev)
 static void nb8800_tx_dma_start(struct net_device *dev)
 {
 	struct nb8800_priv *priv = netdev_priv(dev);
+	unsigned long flags;
 
-	spin_lock_irq(&priv->tx_lock);
+	spin_lock_irqsave(&priv->tx_lock, flags);
 	__nb8800_tx_dma_start(dev);
-	spin_unlock_irq(&priv->tx_lock);
+	spin_unlock_irqrestore(&priv->tx_lock, flags);
 }
 
 static void nb8800_tx_dma_start_irq(struct net_device *dev)
@@ -412,6 +428,9 @@ static int nb8800_xmit(struct sk_buff *skb, struct net_device *dev)
 	unsigned int align;
 	unsigned int next;
 
+	if (skb_put_padto(skb, ETH_ZLEN))
+		return NETDEV_TX_OK;
+
 	if (atomic_read(&priv->tx_free) <= NB8800_DESC_LOW) {
 		netif_stop_queue(dev);
 		return NETDEV_TX_BUSY;
@@ -420,6 +439,11 @@ static int nb8800_xmit(struct sk_buff *skb, struct net_device *dev)
 	align = (8 - (uintptr_t)skb->data) & 7;
 
 	dma_len = skb->len - align;
+	if (unlikely(dma_len == 0)) {
+		dev_kfree_skb(skb);
+		dev->stats.tx_dropped++;
+		return NETDEV_TX_OK;
+	}
 	dma_addr = dma_map_single(&dev->dev, skb->data + align,
 				  dma_len, DMA_TO_DEVICE);
 
@@ -448,14 +472,14 @@ static int nb8800_xmit(struct sk_buff *skb, struct net_device *dev)
 		desc->s_addr =
 			txb->dma_desc + offsetof(struct nb8800_tx_desc, buf);
 		desc->n_addr = txb->dma_desc + sizeof(txd->desc[0]);
-		desc->config = DESC_BTS(2) | DESC_DS | align;
+		desc->config = DESC_BTS(2) | align;
 
 		desc++;
 	}
 
 	desc->s_addr = dma_addr;
 	desc->n_addr = priv->tx_bufs[next].dma_desc;
-	desc->config = DESC_BTS(2) | DESC_DS | DESC_EOF | dma_len;
+	desc->config = DESC_BTS(2) | DESC_EOF | dma_len;
 
 	if (!skb->xmit_more)
 		desc->config |= DESC_EOC;
@@ -554,23 +578,24 @@ static irqreturn_t nb8800_irq(int irq, void *dev_id)
 	struct net_device *dev = dev_id;
 	struct nb8800_priv *priv = netdev_priv(dev);
 	irqreturn_t ret = IRQ_NONE;
+	bool sched_napi = false;
 	u32 val;
 
 	/* tx interrupt */
 	val = nb8800_readl(priv, NB8800_TXC_SR);
 	if (val) {
-		nb8800_writel(priv, NB8800_TXC_SR, val);
+		nb8800_writel(priv, NB8800_TXC_SR, 0xff);
+		nb8800_readl(priv, NB8800_TXC_SR);
 
 		if (val & TSR_DI)
 			nb8800_tx_dma_start_irq(dev);
 
-		if (val & TSR_TI)
-			napi_schedule_irqoff(&priv->napi);
+		if (val & (TSR_TI | TSR_DI))
+			sched_napi = true;
 
 		if (unlikely(val & TSR_DE))
 			netdev_err(dev, "TX DMA error\n");
 
-		/* should never happen with automatic status retrieval */
 		if (unlikely(val & TSR_TO))
 			netdev_err(dev, "TX Status FIFO overflow\n");
 
@@ -580,21 +605,34 @@ static irqreturn_t nb8800_irq(int irq, void *dev_id)
 	/* rx interrupt */
 	val = nb8800_readl(priv, NB8800_RXC_SR);
 	if (val) {
-		nb8800_writel(priv, NB8800_RXC_SR, val);
+		nb8800_writel(priv, NB8800_RXC_SR, 0xff);
+		nb8800_readl(priv, NB8800_RXC_SR);
 
 		if (likely(val & (RSR_RI | RSR_DI))) {
 			nb8800_writel(priv, NB8800_RX_ITR, priv->rx_itr_poll);
-			napi_schedule_irqoff(&priv->napi);
+			sched_napi = true;
 		}
 
 		if (unlikely(val & RSR_DE))
 			netdev_err(dev, "RX DMA error\n");
 
-		/* should never happen with automatic status retrieval */
 		if (unlikely(val & RSR_RO))
 			netdev_err(dev, "RX Status FIFO overflow\n");
 
 		ret = IRQ_HANDLED;
+	}
+
+	/* Wake-on-LAN status clear (vendor tangox_enet.c parity) */
+	if (unlikely(nb8800_readb(priv, 0x7f) == 1)) {
+		nb8800_writeb(priv, 0x7e, 0);
+		nb8800_writeb(priv, 0x7f, 0);
+		ret = IRQ_HANDLED;
+	}
+
+	if (sched_napi && napi_schedule_prep(&priv->napi)) {
+		if (!test_and_set_bit(0, &nb8800_irq_masked))
+			disable_irq_nosync(dev->irq);
+		__napi_schedule_irqoff(&priv->napi);
 	}
 
 	return ret;
@@ -668,11 +706,10 @@ static void nb8800_link_reconfigure(struct net_device *dev)
 			change = 1;
 		}
 
-		nb8800_mac_config(dev);
-		nb8800_mac_rx(dev, true);
-		nb8800_mac_tx(dev, true);
-		nb8800_start_rx(dev);
-		nb8800_pause_config(dev);
+		if (change) {
+			nb8800_mac_config(dev);
+			nb8800_pause_config(dev);
+		}
 	}
 
 	if (phydev->link != priv->link) {
@@ -900,7 +937,7 @@ static int nb8800_dma_stop(struct net_device *dev)
 
 	txd->desc[0].s_addr =
 		txb->dma_desc + offsetof(struct nb8800_tx_desc, buf);
-	txd->desc[0].config = DESC_BTS(2) | DESC_DS | DESC_EOF | DESC_EOC | 8;
+	txd->desc[0].config = DESC_BTS(2) | DESC_EOF | DESC_EOC | 8;
 	memset(txd->buf, 0, sizeof(txd->buf));
 
 	nb8800_mac_af(dev, false);
@@ -970,6 +1007,7 @@ static int nb8800_open(struct net_device *dev)
 
 	nb8800_pause_adv(dev);
 
+	clear_bit(0, &nb8800_irq_masked);
 	netdev_reset_queue(dev);
 	napi_enable(&priv->napi);
 	netif_start_queue(dev);
@@ -1005,6 +1043,8 @@ static int nb8800_stop(struct net_device *dev)
 
 	netif_stop_queue(dev);
 	napi_disable(&priv->napi);
+	if (test_and_clear_bit(0, &nb8800_irq_masked))
+		enable_irq(dev->irq);
 
 	nb8800_dma_stop(dev);
 	nb8800_mac_rx(dev, false);
@@ -1214,7 +1254,7 @@ static int nb8800_hw_init(struct net_device *dev)
 	val |= TCR_DM;		/* DMA descriptor mode */
 	val |= TCR_RS;		/* automatically store tx status  */
 	val |= TCR_DIE;		/* interrupt on DMA chain completion */
-	val |= TCR_TFI(7);	/* interrupt after 7 frames transmitted */
+	val |= TCR_TFI(1);	/* interrupt after 1 frame transmitted */
 	val |= TCR_BTS(2);	/* 32-byte bus transaction size */
 	nb8800_writel(priv, NB8800_TXC_CR, val);
 

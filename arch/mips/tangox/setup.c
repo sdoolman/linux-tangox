@@ -75,27 +75,65 @@ static void tangox_machine_restart(char *command)
 	writel(tmp, host_base + 0x1700);
 	mdelay(5);
 
-	/* 4. Restore CPU remap registers to Yamon boot state */
-	for (i = 0; i < 8; i++) {
+	/* 4. Restore CPU remap registers to Yamon boot state:
+	 * REMAP0_BASE (0x1fc00000) is mandatory for MIPS reset vector (0xbfc00000) to reach ROM!
+	 * Never write tangox_boot_remap[0] here because stock kernel overwrote it with DRAM 0x84000000. */
+	writel(REMAP0_BASE, remap_base + 0);
+	writel(REMAP1_BASE, remap_base + 4);
+	for (i = 2; i < 8; i++) {
 		if (tangox_boot_remap[i])
 			writel(tangox_boot_remap[i], remap_base + i * 4);
 		else
-			writel(i == 0 ? REMAP0_BASE : (i == 1 ? REMAP1_BASE : (0x04000000UL * (i - 1))), remap_base + i * 4);
+			writel(0x04000000UL * (i - 1), remap_base + i * 4);
 	}
 	mb();
 
-	/* 5. Trigger clean hardware watchdog reset (~100 us delay) */
-	writeb(0x80, sys_base + 0xFD07);
-	writeb(0x01, sys_base + 0xFD04);
+	/* 5. Trigger clean hardware watchdog reset (~100 us delay via 32-bit GBUS writes) */
+	writel(0x80000001UL, sys_base + 0xFD04);
+	writel(0, sys_base + 0xFD00);
+	writel(0x00000001UL, sys_base + 0xFD04);
 	writel(2700, sys_base + 0xFD00);
-	writeb(0x00, sys_base + 0xFD07);
+	iob();
 
 	while (1)
 		cpu_relax();
 }
 
+#include <linux/kmsg_dump.h>
+
+static void tangox_kmsg_dump(struct kmsg_dumper *dumper,
+			     enum kmsg_dump_reason reason)
+{
+	static char kmsg_buf[512];
+	size_t len = 0;
+	volatile u32 *hdr = (volatile u32 *)0xA0061840UL;
+	volatile u8 *dst = (volatile u8 *)0xA0061848UL;
+	size_t copy_len, start, i;
+
+	if (reason != KMSG_DUMP_OOPS && reason != KMSG_DUMP_PANIC)
+		return;
+
+	hdr[0] = 0x53504F4FUL; /* "OOPS" */
+	hdr[1] = (u32)reason;
+
+	if (kmsg_dump_get_buffer(dumper, true, kmsg_buf, sizeof(kmsg_buf), &len) && len > 0) {
+		copy_len = len > 180 ? 180 : len;
+		start = len - copy_len;
+		for (i = 0; i < copy_len; i++)
+			dst[i] = (u8)kmsg_buf[start + i];
+		dst[copy_len] = 0;
+	}
+	iob();
+}
+
+static struct kmsg_dumper tangox_kmsg_dumper = {
+	.dump = tangox_kmsg_dump,
+};
+
 void __init plat_mem_setup(void)
 {
+	*(volatile u32 *)0xA0061840UL = 0;
+	kmsg_dump_register(&tangox_kmsg_dumper);
 	_machine_restart = tangox_machine_restart;
 	_machine_halt = tangox_machine_halt;
 	pm_power_off = tangox_machine_power_off;

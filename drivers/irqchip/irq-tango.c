@@ -48,12 +48,13 @@ struct tangox_irq_chip {
 
 static inline u32 intc_readl(struct tangox_irq_chip *chip, int reg)
 {
-	return readl_relaxed(chip->base + reg);
+	return readl(chip->base + reg);
 }
 
 static inline void intc_writel(struct tangox_irq_chip *chip, int reg, u32 val)
 {
-	writel_relaxed(val, chip->base + reg);
+	writel(val, chip->base + reg);
+	iob();
 }
 
 static void tangox_dispatch_irqs(struct irq_domain *dom, unsigned int status,
@@ -148,10 +149,12 @@ static void __init tangox_irq_init_chip(struct irq_chip_generic *gc,
 
 		ct[i].regs.enable = ctl_base + IRQ_EN_SET;
 		ct[i].regs.disable = ctl_base + IRQ_EN_CLR;
+		ct[i].regs.mask = ctl_base + IRQ_EN_CLR;
 		ct[i].regs.ack = edge_base + EDGE_RAWSTAT;
 		ct[i].regs.type = edge_base;
 	}
 
+	ct[0].chip.irq_mask_ack = irq_gc_mask_disable_reg;
 	ct[0].type = IRQ_TYPE_LEVEL_MASK;
 	ct[0].handler = handle_level_irq;
 
