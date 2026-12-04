@@ -50,10 +50,10 @@ jobs:
 
       - name: Silicon Safety & Entrypoint Verification (Gate 3)
         run: |
-          mipsel-linux-gnu-readelf -h vmlinux | grep -q 'Entry point address:.*0x84000400'
+          mipsel-linux-gnu-nm vmlinux | grep -q '^84000400 T __kernel_entry$'
           mipsel-linux-gnu-nm vmlinux | grep -q 'tangox_machine_restart'
           mipsel-linux-gnu-nm vmlinux | grep -q 'tangox_boot_remap'
-          echo "Gate 3 PASS: Entry 0x84000400 and clean restart hooks verified."
+          echo "Gate 3 PASS: __kernel_entry @ 0x84000400 and clean restart hooks verified."
 
       - name: Upload Kernel Artifact
         uses: actions/upload-artifact@v4
