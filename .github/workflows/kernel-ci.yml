@@ -16,21 +16,44 @@ jobs:
       - name: Checkout kernel repository
         uses: actions/checkout@v4
 
-      - name: Install MIPS Cross-Compiler & Toolchain
+      - name: Install MIPS Cross-Compiler, ccache & Build Tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y gcc-mipsel-linux-gnu binutils-mipsel-linux-gnu bc bison flex libelf-dev libssl-dev
+          sudo apt-get install -y gcc-mipsel-linux-gnu binutils-mipsel-linux-gnu \
+            ccache bc bison flex libelf-dev libssl-dev
+
+      - name: Cache ccache
+        uses: actions/cache@v4
+        with:
+          path: ~/.ccache
+          key: linux-tangox-ccache-${{ github.ref_name }}-${{ hashFiles('arch/mips/configs/pch_a210_defconfig') }}
+          restore-keys: |
+            linux-tangox-ccache-${{ github.ref_name }}-
+            linux-tangox-ccache-
 
       - name: Configure Linux Kernel (pch_a210_defconfig)
         run: |
           make ARCH=mips CROSS_COMPILE=mipsel-linux-gnu- pch_a210_defconfig
+          grep -q '^CONFIG_TANGOX_REMAP=y$' .config
+          grep -q '^CONFIG_SATA_DWC=y$' .config
+          grep -q '^CONFIG_USB_EHCI_HCD_PLATFORM=y$' .config
+          grep -q '^CONFIG_USB_OHCI_HCD_PLATFORM=y$' .config
 
       - name: Compile Kernel Image & Flat Binary
         run: |
-          make -j2 ARCH=mips CROSS_COMPILE=mipsel-linux-gnu- vmlinux
+          ccache -z
+          make -j$(nproc) ARCH=mips CROSS_COMPILE="ccache mipsel-linux-gnu-" vmlinux
+          ccache -s
           mipsel-linux-gnu-objcopy -O binary vmlinux vmlinux.bin
           ls -lh vmlinux vmlinux.bin
           sha256sum vmlinux.bin
+
+      - name: Silicon Safety & Entrypoint Verification (Gate 3)
+        run: |
+          mipsel-linux-gnu-readelf -h vmlinux | grep -q 'Entry point address:.*0x84000400'
+          mipsel-linux-gnu-nm vmlinux | grep -q 'tangox_machine_restart'
+          mipsel-linux-gnu-nm vmlinux | grep -q 'tangox_boot_remap'
+          echo "Gate 3 PASS: Entry 0x84000400 and clean restart hooks verified."
 
       - name: Upload Kernel Artifact
         uses: actions/upload-artifact@v4
